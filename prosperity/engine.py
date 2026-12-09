@@ -29,8 +29,10 @@ class TraderProtocol(Protocol):
 
 
 class ProsperityBacktester:
-    def __init__(self, position_limits: Dict[str, int]):
+    def __init__(self, position_limits: Dict[str, int], passive_fill_prob: float = 0.35, seed: int = 42):
         self.position_limits = position_limits
+        self.passive_fill_prob = passive_fill_prob
+        self.rng = np.random.default_rng(seed)
 
     def run(self, trader: TraderProtocol, market_steps: List[Dict[str, OrderDepth]]) -> dict:
         positions: Dict[str, int] = {sym: 0 for sym in self.position_limits}
@@ -38,7 +40,6 @@ class ProsperityBacktester:
         equity_curve: List[float] = []
 
         for t, depths in enumerate(market_steps):
-            # Deep copy depths so strategy mutations do not corrupt matching
             snap = {
                 s: OrderDepth(dict(d.buy_orders), dict(d.sell_orders))
                 for s, d in depths.items()
@@ -49,14 +50,16 @@ class ProsperityBacktester:
             for sym, orders in orders_by_sym.items():
                 limit = self.position_limits[sym]
                 depth = depths[sym]
-                asks = sorted(depth.sell_orders.items())            # lowest ask first
-                bids = sorted(depth.buy_orders.items(), reverse=True)  # highest bid first
+                asks = sorted(depth.sell_orders.items())
+                bids = sorted(depth.buy_orders.items(), reverse=True)
+                best_bid = bids[0][0] if bids else None
+                best_ask = asks[0][0] if asks else None
 
                 for order in orders:
                     qty = order.quantity
                     if qty > 0:
-                        max_buy = limit - positions[sym]
-                        rem = min(qty, max(0, max_buy))
+                        rem = min(qty, max(0, limit - positions[sym]))
+                        # 1. Aggressive cross against resting asks
                         for ask_px, ask_vol in asks:
                             if rem <= 0 or ask_px > order.price:
                                 break
@@ -64,9 +67,15 @@ class ProsperityBacktester:
                             positions[sym] += fill
                             cash -= fill * ask_px
                             rem -= fill
+                        # 2. Passive fill if resting inside spread (order.price > best_bid)
+                        if rem > 0 and best_bid is not None and order.price > best_bid:
+                            if self.rng.random() < self.passive_fill_prob:
+                                fill = min(rem, 5)
+                                positions[sym] += fill
+                                cash -= fill * order.price
                     elif qty < 0:
-                        max_sell = limit + positions[sym]
-                        rem = min(-qty, max(0, max_sell))
+                        rem = min(-qty, max(0, limit + positions[sym]))
+                        # 1. Aggressive cross against resting bids
                         for bid_px, bid_vol in bids:
                             if rem <= 0 or bid_px < order.price:
                                 break
@@ -74,8 +83,13 @@ class ProsperityBacktester:
                             positions[sym] -= fill
                             cash += fill * bid_px
                             rem -= fill
+                        # 2. Passive fill if resting inside spread (order.price < best_ask)
+                        if rem > 0 and best_ask is not None and order.price < best_ask:
+                            if self.rng.random() < self.passive_fill_prob:
+                                fill = min(rem, 5)
+                                positions[sym] -= fill
+                                cash += fill * order.price
 
-            # Mark-to-market at mid-price
             mtm = cash
             for sym, pos in positions.items():
                 d = depths[sym]
