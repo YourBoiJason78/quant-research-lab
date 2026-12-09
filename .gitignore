@@ -2,3 +2,4 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+live_broker/paper_holdings.json
