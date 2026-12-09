@@ -3,7 +3,7 @@ from typing import Dict, List, Tuple
 import numpy as np
 import pandas as pd
 import yfinance as yf
-from worldquant.alphas import ALPHA_LIBRARY, ts_mean, ts_zscore
+from worldquant.alphas import ts_delta, ts_mean, ts_std, ts_zscore
 from worldquant.alpha_sim import backtest_cross_sectional_alpha
 
 NIFTY_IT_TICKERS: List[str] = [
@@ -12,7 +12,7 @@ NIFTY_IT_TICKERS: List[str] = [
     "HCLTECH.NS",
     "TECHM.NS",
     "WIPRO.NS",
-    "LTIM.NS",
+    "LTM.NS",
     "PERSISTENT.NS",
     "COFORGE.NS",
     "MPHASIS.NS",
@@ -27,7 +27,7 @@ def fetch_sector_ohlcv(
     raw = yf.download(tickers, period=period, auto_adjust=True, progress=False)
     valid_syms: List[str] = []
     for sym in tickers:
-        if sym in raw["Close"].columns and raw["Close"][sym].dropna().shape[0] > 200:
+        if sym in raw["Close"].columns and raw["Close"][sym].dropna().shape[0] > 150:
             valid_syms.append(sym)
 
     close_df = raw["Close"][valid_syms].ffill().dropna()
@@ -44,7 +44,7 @@ def fetch_sector_ohlcv(
     volume = vol_df.to_numpy(dtype=np.float64)
     vwap = (high + low + close) / 3.0
 
-    # Delay=1 forward open-to-open or close-to-close return
+    # Delay=1 forward close-to-close return
     ret = np.zeros_like(close)
     ret[1:] = (close[1:] - close[:-1]) / np.maximum(close[:-1], 1e-8)
     fwd_ret = np.zeros_like(ret)
@@ -61,40 +61,76 @@ def fetch_sector_ohlcv(
     return valid_syms, data, fwd_ret
 
 
-def alpha_sector_residual_reversion(data: Dict[str, np.ndarray]) -> np.ndarray:
-    """
-    Captures stock-specific overshoot relative to the equal-weighted IT sector return,
-    damped by abnormal volume spikes.
-    BRAIN Fast Expression:
-      -group_neutralize(ts_delta(close, 3) / delay(close, 3), subindustry)
-    """
+def alpha_vwap_trend(data: Dict[str, np.ndarray]) -> np.ndarray:
+    # BRAIN: rank((close - vwap) / (high - low + 1e-6))
+    spread = np.maximum(data["high"] - data["low"], 1e-6)
+    return (data["close"] - data["vwap"]) / spread
+
+
+def alpha_intraday_clv_breakout(data: Dict[str, np.ndarray]) -> np.ndarray:
+    # BRAIN: rank(((2*close - high - low)/(high - low + 1e-6)) * (volume / ts_mean(volume, 20)))
+    hl = np.maximum(data["high"] - data["low"], 1e-6)
+    clv = (2.0 * data["close"] - data["high"] - data["low"]) / hl
+    rel_vol = np.divide(
+        data["volume"],
+        ts_mean(data["volume"], 20),
+        out=np.ones_like(clv),
+        where=ts_mean(data["volume"], 20) > 1e-8,
+    )
+    return clv * rel_vol
+
+
+def alpha_overnight_gap_momentum(data: Dict[str, np.ndarray]) -> np.ndarray:
+    # BRAIN: rank((open - delay(close, 1)) / delay(close, 1))
     close = data["close"]
-    ret3 = np.zeros_like(close)
-    ret3[3:] = (close[3:] - close[:-3]) / np.maximum(close[:-3], 1e-8)
-    sector_ret3 = np.mean(ret3, axis=1, keepdims=True)
-    idio_ret3 = ret3 - sector_ret3
-    vol_z = np.clip(ts_zscore(data["volume"], 15), -2.0, 2.0)
-    return -idio_ret3 * (1.0 + 0.25 * vol_z)
+    gap = np.zeros_like(close)
+    gap[1:] = (data["open"][1:] - close[:-1]) / np.maximum(close[:-1], 1e-8)
+    return gap
+
+
+def alpha_residual_mom_5d(data: Dict[str, np.ndarray]) -> np.ndarray:
+    # BRAIN: group_neutralize(ts_delta(close, 5) / delay(close, 5), subindustry)
+    close = data["close"]
+    ret5 = np.zeros_like(close)
+    ret5[5:] = (close[5:] - close[:-5]) / np.maximum(close[:-5], 1e-8)
+    return ret5 - np.mean(ret5, axis=1, keepdims=True)
+
+
+def alpha_vol_price_confirmation(data: Dict[str, np.ndarray]) -> np.ndarray:
+    # BRAIN: rank(ts_zscore(close, 10) * ts_zscore(volume, 10))
+    return ts_zscore(data["close"], 10) * ts_zscore(data["volume"], 10)
+
+
+def alpha_low_vol_quality_mom(data: Dict[str, np.ndarray]) -> np.ndarray:
+    # Smooth trend divided by realized volatility (penalizes erratic spikes)
+    # BRAIN: rank((ts_delta(close, 10) / delay(close, 10)) / (ts_std(returns, 20) + 1e-6))
+    close = data["close"]
+    ret1 = np.zeros_like(close)
+    ret1[1:] = (close[1:] - close[:-1]) / np.maximum(close[:-1], 1e-8)
+    mom10 = np.zeros_like(close)
+    mom10[10:] = (close[10:] - close[:-10]) / np.maximum(close[:-10], 1e-8)
+    vol20 = ts_std(ret1, 20)
+    return np.divide(mom10, vol20, out=np.zeros_like(close), where=vol20 > 1e-8)
 
 
 def mine_nifty_it_alphas(period: str = "2y", cost_bps: float = 10.0) -> pd.DataFrame:
     syms, data, fwd_ret = fetch_sector_ohlcv(NIFTY_IT_TICKERS, period=period)
-    sectors = np.zeros(len(syms), dtype=int)  # Single-industry dollar-neutral book
+    print(f"Loaded {len(syms)} Nifty IT symbols ({data['close'].shape[0]} trading days): {syms}")
+    sectors = np.zeros(len(syms), dtype=int)
 
     candidates = [
-        (spec.name, spec.fast_expression, spec.fn) for spec in ALPHA_LIBRARY
-    ] + [
-        (
-            "IT_Residual_Rev_3D",
-            "-group_neutralize(ts_delta(close, 3) / delay(close, 3), subindustry)",
-            alpha_sector_residual_reversion,
-        )
+        ("VWAP_Trend", "rank((close - vwap) / (high - low + 1e-6))", alpha_vwap_trend),
+        ("Intraday_CLV_Breakout", "rank(((2*close - high - low)/(high - low + 1e-6)) * (volume / ts_mean(volume, 20)))", alpha_intraday_clv_breakout),
+        ("Overnight_Gap_Mom", "rank((open - delay(close, 1)) / delay(close, 1))", alpha_overnight_gap_momentum),
+        ("IT_Residual_Mom_5D", "group_neutralize(ts_delta(close, 5) / delay(close, 5), subindustry)", alpha_residual_mom_5d),
+        ("Vol_Price_Confirm", "rank(ts_zscore(close, 10) * ts_zscore(volume, 10))", alpha_vol_price_confirmation),
+        ("LowVol_Quality_Mom_10D", "rank((ts_delta(close, 10) / delay(close, 10)) / (ts_std(returns, 20) + 1e-6))", alpha_low_vol_quality_mom),
     ]
 
     rows = []
     for name, expr, fn in candidates:
         sig = fn(data)
-        for decay in (1, 3, 5, 8):
+        for decay in (1, 3, 5, 10):
             stats = backtest_cross_sectional_alpha(
                 raw_signal=sig,
                 forward_returns=fwd_ret,
@@ -113,8 +149,7 @@ def mine_nifty_it_alphas(period: str = "2y", cost_bps: float = 10.0) -> pd.DataF
                 "brain_expr": expr,
             })
 
-    df = pd.DataFrame(rows).sort_values(by=["fitness", "sharpe"], ascending=False)
-    return df
+    return pd.DataFrame(rows).sort_values(by=["fitness", "sharpe"], ascending=False)
 
 
 if __name__ == "__main__":
